@@ -1,0 +1,14 @@
+# Build outputs
+/target/
+/dist/
+**/*.rs.bk
+
+# Runtime logs and dumps produced next to the injector
+*.log
+dump.txt
+classes_all.txt
+
+# Local-only working directories and task notes
+/recon/
+/tools/
+/TASK-*.md
