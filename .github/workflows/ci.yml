@@ -9,12 +9,15 @@ on:
 jobs:
   commit-messages:
     if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'renovate[bot]')
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, windows, x64, local]
     env:
       EVENT_NAME: ${{ github.event_name }}
       BEFORE: ${{ github.event.before }}
       AFTER: ${{ github.sha }}
       PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    defaults:
+      run:
+        shell: powershell
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -22,40 +25,48 @@ jobs:
           fetch-depth: 0
 
       - name: Check Conventional Commits format
-        shell: bash
         run: |
-          set -euo pipefail
-          pattern='^(feat|fix|docs|refactor|perf|test|build|ci|chore)(\([a-zA-Z0-9._/-]+\))?!?: .+'
-          if [ "$EVENT_NAME" = "pull_request" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
-            range="${PR_BASE_SHA}..HEAD"
-          elif [ "$EVENT_NAME" = "push" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            range="${BEFORE}..${AFTER}"
-          else
-            range="HEAD"
-          fi
-          fail=0
-          count=0
-          for sha in $(git rev-list "$range"); do
-            subject=$(git log -1 --format=%s "$sha")
-            count=$((count + 1))
-            if [[ ! "$subject" =~ $pattern ]]; then
-              echo "::error::Commit $sha does not follow Conventional Commits: $subject"
-              fail=1
-            fi
-          done
-          echo "Checked $count commit(s) in range $range"
-          exit $fail
+          $pattern = '^(feat|fix|docs|refactor|perf|test|build|ci|chore)(\([a-zA-Z0-9._/-]+\))?!?: .+'
+          $range = $null
+          if ($env:EVENT_NAME -eq 'pull_request' -and $env:PR_BASE_SHA) {
+            git cat-file -e "$($env:PR_BASE_SHA)^{commit}" 2>$null
+            if ($LASTEXITCODE -eq 0) { $range = "$($env:PR_BASE_SHA)..HEAD" }
+          } elseif ($env:EVENT_NAME -eq 'push' -and $env:BEFORE -and $env:BEFORE -notmatch '^0+$') {
+            git cat-file -e "$($env:BEFORE)^{commit}" 2>$null
+            if ($LASTEXITCODE -eq 0) { $range = "$($env:BEFORE)..$($env:AFTER)" }
+          }
+          if (-not $range) { $range = 'HEAD' }
+          $fail = $false
+          $count = 0
+          $revs = git rev-list $range
+          if (-not $revs) { $revs = @() }
+          foreach ($sha in @($revs)) {
+            if (-not $sha) { continue }
+            $count += 1
+            $subject = (git log -1 --format=%s $sha)
+            if ($subject -notmatch $pattern) {
+              Write-Host "::error::Commit $sha does not follow Conventional Commits: $subject"
+              $fail = $true
+            }
+          }
+          Write-Host "Checked $count commit(s) in range $range"
+          if ($fail) { exit 1 }
 
   build:
-    runs-on: windows-latest
+    runs-on: [self-hosted, windows, x64, local]
+    defaults:
+      run:
+        shell: powershell
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Show local Rust toolchain
+        run: |
+          cargo --version
+          rustc --version
+          cargo fmt --version
+          cargo clippy --version
 
       - name: Check formatting
         run: cargo fmt --all -- --check
