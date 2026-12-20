@@ -94,4 +94,6 @@ cargo build --release --workspace
 
 ## 许可证
 
-本项目基于 `MIT` 许可证开源，详见 [LICENSE](./LICENSE)。
+本仓库中由 chitsanfei 原创的代码以源码可用（source-available）方式发布，适用 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)。
+
+本许可证不涵盖第三方材料，包括 `docs/icon.png` 及第三方游戏素材。此变更不影响先前发布版本所适用的原许可条款。
