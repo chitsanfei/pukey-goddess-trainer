@@ -9,15 +9,16 @@ on:
 jobs:
   commit-messages:
     if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'renovate[bot]')
-    runs-on: [self-hosted, windows, x64, local]
+    runs-on: ubuntu-latest
     env:
       EVENT_NAME: ${{ github.event_name }}
       BEFORE: ${{ github.event.before }}
       AFTER: ${{ github.sha }}
       PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     defaults:
       run:
-        shell: powershell
+        shell: pwsh
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -28,9 +29,22 @@ jobs:
         run: |
           $pattern = '^(feat|fix|docs|refactor|perf|test|build|ci|chore)(\([a-zA-Z0-9._/-]+\))?!?: .+'
           $range = $null
-          if ($env:EVENT_NAME -eq 'pull_request' -and $env:PR_BASE_SHA) {
+          if ($env:EVENT_NAME -eq 'pull_request') {
+            if (-not $env:PR_BASE_SHA -or -not $env:PR_HEAD_SHA) {
+              Write-Host "::error::Missing pull request base or head SHA"
+              exit 1
+            }
             git cat-file -e "$($env:PR_BASE_SHA)^{commit}" 2>$null
-            if ($LASTEXITCODE -eq 0) { $range = "$($env:PR_BASE_SHA)..HEAD" }
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Pull request base SHA $($env:PR_BASE_SHA) cannot be resolved"
+              exit 1
+            }
+            git cat-file -e "$($env:PR_HEAD_SHA)^{commit}" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Pull request head SHA $($env:PR_HEAD_SHA) cannot be resolved"
+              exit 1
+            }
+            $range = "$($env:PR_BASE_SHA)..$($env:PR_HEAD_SHA)"
           } elseif ($env:EVENT_NAME -eq 'push' -and $env:BEFORE -and $env:BEFORE -notmatch '^0+$') {
             git cat-file -e "$($env:BEFORE)^{commit}" 2>$null
             if ($LASTEXITCODE -eq 0) { $range = "$($env:BEFORE)..$($env:AFTER)" }
@@ -39,6 +53,10 @@ jobs:
           $fail = $false
           $count = 0
           $revs = git rev-list $range
+          if ($env:EVENT_NAME -eq 'pull_request' -and $LASTEXITCODE -ne 0) {
+            Write-Host "::error::Failed to resolve commit range $range"
+            exit 1
+          }
           if (-not $revs) { $revs = @() }
           foreach ($sha in @($revs)) {
             if (-not $sha) { continue }
@@ -53,13 +71,19 @@ jobs:
           if ($fail) { exit 1 }
 
   build:
-    runs-on: [self-hosted, windows, x64, local]
+    runs-on: windows-latest
     defaults:
       run:
         shell: powershell
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Prepare stable Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup component add --toolchain stable rustfmt clippy
+          rustup default stable
 
       - name: Show local Rust toolchain
         run: |
