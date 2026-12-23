@@ -62,6 +62,19 @@ impl LogQueue {
     }
 }
 
+/// Validate the result of `SetTimer` used to drain the UI log queue.
+///
+/// `SetTimer` returns 0 when the timer could not be armed; without a drain
+/// timer queued lines would never reach the edit control, so callers must
+/// report the failure and exit safely instead of running with a stuck queue.
+pub fn validate_drain_timer(timer_id: usize) -> Result<usize, String> {
+    if timer_id == 0 {
+        Err("日志排空定时器创建失败，队列中的日志将无法显示".to_string())
+    } else {
+        Ok(timer_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +148,18 @@ mod tests {
         assert!(batch.ends_with(&format!("line {}\r\n", MAX_PENDING_LOG_LINES + 1)));
         assert_eq!(batch.lines().count(), MAX_PENDING_LOG_LINES);
         assert_eq!(q.take_batch(), "");
+    }
+
+    #[test]
+    fn simulated_timer_failure_reports_actionable_error() {
+        let err = validate_drain_timer(0).unwrap_err();
+        assert!(err.contains("日志"), "unexpected error: {err}");
+        assert!(err.contains("定时器"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn armed_timer_returns_its_id() {
+        assert_eq!(validate_drain_timer(7), Ok(7));
+        assert_eq!(validate_drain_timer(usize::MAX), Ok(usize::MAX));
     }
 }

@@ -16,6 +16,7 @@ const TARGET_EXE: &str = "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe";
 const STEAM_URL: &str = "steam://rungameid/4150720";
 const WM_APP_CLOSE: u32 = 0x8001;
 const TIMER_LOG_DRAIN: usize = 3;
+const MB_ICONERROR: u32 = 0x00000010;
 
 static EDIT_HWND: AtomicUsize = AtomicUsize::new(0);
 static STATUS_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -797,6 +798,20 @@ unsafe extern "system" fn wndproc(
     }
 }
 
+fn fail_log_timer(reason: &str, err: u32) -> ! {
+    let text = wide(&format!("{}（GetLastError={}）。", reason, err));
+    let caption = wide("PUKEY GODDESS SHOT TRICK - Trainer");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_ICONERROR,
+        );
+    }
+    std::process::exit(1);
+}
+
 fn gui() {
     unsafe {
         let con = GetConsoleWindow();
@@ -910,7 +925,12 @@ fn gui() {
         setup_sprite();
         SetTimer(hwnd, 1, 1000, std::ptr::null_mut());
         SetTimer(hwnd, 2, 15, std::ptr::null_mut());
-        SetTimer(hwnd, TIMER_LOG_DRAIN, 50, std::ptr::null_mut());
+        let drain_timer = SetTimer(hwnd, TIMER_LOG_DRAIN, 50, std::ptr::null_mut());
+        let drain_timer_err = GetLastError();
+        if let Err(reason) = log_queue::validate_drain_timer(drain_timer) {
+            DestroyWindow(hwnd);
+            fail_log_timer(&reason, drain_timer_err);
+        }
         probe_existing();
         refresh_status();
         append_ui("PUKEY GODDESS SHOT TRICK trainer");
