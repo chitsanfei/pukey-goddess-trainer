@@ -1,9 +1,11 @@
 //! Trainer entry point: CLI `inject`/`eject` commands and the Win32 GUI.
 // Win32 FFI names keep SDK casing; some CLI helpers exist only for diagnostics.
 #![allow(non_snake_case, dead_code)]
+mod log_queue;
 mod sprite;
 mod win;
 
+use log_queue::LogQueue;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -13,6 +15,8 @@ use win::*;
 const TARGET_EXE: &str = "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe";
 const STEAM_URL: &str = "steam://rungameid/4150720";
 const WM_APP_CLOSE: u32 = 0x8001;
+const TIMER_LOG_DRAIN: usize = 3;
+const MB_ICONERROR: u32 = 0x00000010;
 
 static EDIT_HWND: AtomicUsize = AtomicUsize::new(0);
 static STATUS_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -20,6 +24,7 @@ static SESSION_PID: AtomicU32 = AtomicU32::new(0);
 static INJECTED: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
 static LAST_WRITE: Mutex<String> = Mutex::new(String::new());
+static PENDING_LOGS: Mutex<LogQueue> = Mutex::new(LogQueue::new());
 static SPRITE_MEMDC: AtomicUsize = AtomicUsize::new(0);
 static SPRITE_BITS: AtomicUsize = AtomicUsize::new(0);
 static SPRITE_BMP: AtomicUsize = AtomicUsize::new(0);
@@ -437,17 +442,39 @@ fn send_cmd(cmd: &str) -> Result<String, String> {
 // GUI
 // ---------------------------------------------------------------------------
 
+/// Queue one log line for the UI thread. Background threads never touch
+/// window handles: the UI timer drains the bounded queue in batches, so a
+/// failed wake-up cannot strand lines and a destroyed window cannot receive
+/// updates through a stale handle.
 fn append_ui(text: &str) {
+    PENDING_LOGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(text);
+}
+
+/// Append raw text to the edit control. Runs on the UI thread only.
+fn append_edit_raw(text: &str) {
     let hwnd = EDIT_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
         return;
     }
-    let line = format!("{}\r\n", text);
-    let w = wide(&line);
+    let w = wide(text);
     unsafe {
         let h = hwnd as *mut c_void;
         SendMessageW(h, EM_SETSEL, usize::MAX, -1);
         SendMessageW(h, EM_REPLACESEL, 0, w.as_ptr() as isize);
+    }
+}
+
+/// Drain queued log lines into the edit control on the UI thread.
+fn drain_pending_logs() {
+    let batch = {
+        let mut q = PENDING_LOGS.lock().unwrap_or_else(|e| e.into_inner());
+        q.take_batch()
+    };
+    if !batch.is_empty() {
+        append_edit_raw(&batch);
     }
 }
 
@@ -712,6 +739,14 @@ unsafe extern "system" fn wndproc(
                 103 => run_win_async(),
                 104 => run_async("info", || send_cmd("info")),
                 105 => {
+                    // Clear removes lines whose push completed before this
+                    // lock; worker lines arriving afterwards are queued
+                    // normally and shown on the next drain. Pre-clear
+                    // truncation/drop notices are suppressed too.
+                    PENDING_LOGS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                     let hwnd = EDIT_HWND.load(Ordering::SeqCst) as *mut c_void;
                     if !hwnd.is_null() {
                         SendMessageW(hwnd, WM_SETTEXT, 0, wide("").as_ptr() as isize);
@@ -732,6 +767,7 @@ unsafe extern "system" fn wndproc(
             match wparam {
                 1 => refresh_status(),
                 2 => animate(hwnd),
+                TIMER_LOG_DRAIN => drain_pending_logs(),
                 _ => {}
             }
             0
@@ -746,15 +782,47 @@ unsafe extern "system" fn wndproc(
         }
         WM_APP_CLOSE => {
             unsafe { KillTimer(hwnd, 1) };
+            unsafe { KillTimer(hwnd, TIMER_LOG_DRAIN) };
+            // Stop accepting late worker logs first, then flush everything
+            // already enqueued to the edit control while it is still alive.
+            // Runs on the UI thread before DestroyWindow: no stale HWND, no
+            // cross-thread wait, and the exit sequence is unchanged.
+            PENDING_LOGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .close();
+            drain_pending_logs();
             unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_DESTROY => {
+            // Any destroy path stops accepting logs; drop the handle so late
+            // drains never reach a stale HWND and clear any remaining lines
+            // (a normal close already drained them in WM_APP_CLOSE).
+            EDIT_HWND.store(0, Ordering::SeqCst);
+            let mut logs = PENDING_LOGS.lock().unwrap_or_else(|e| e.into_inner());
+            logs.close();
+            logs.clear();
+            drop(logs);
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn fail_log_timer(reason: &str, err: u32) -> ! {
+    let text = wide(&format!("{}（GetLastError={}）。", reason, err));
+    let caption = wide("PUKEY GODDESS SHOT TRICK - Trainer");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_ICONERROR,
+        );
+    }
+    std::process::exit(1);
 }
 
 fn gui() {
@@ -870,6 +938,12 @@ fn gui() {
         setup_sprite();
         SetTimer(hwnd, 1, 1000, std::ptr::null_mut());
         SetTimer(hwnd, 2, 15, std::ptr::null_mut());
+        let drain_timer = SetTimer(hwnd, TIMER_LOG_DRAIN, 50, std::ptr::null_mut());
+        let drain_timer_err = GetLastError();
+        if let Err(reason) = log_queue::validate_drain_timer(drain_timer) {
+            DestroyWindow(hwnd);
+            fail_log_timer(&reason, drain_timer_err);
+        }
         probe_existing();
         refresh_status();
         append_ui("PUKEY GODDESS SHOT TRICK trainer");
