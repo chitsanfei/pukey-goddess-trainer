@@ -15,9 +15,8 @@ use win::*;
 const TARGET_EXE: &str = "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe";
 const STEAM_URL: &str = "steam://rungameid/4150720";
 const WM_APP_CLOSE: u32 = 0x8001;
-const WM_APP_LOG: u32 = 0x8002;
+const TIMER_LOG_DRAIN: usize = 3;
 
-static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 static EDIT_HWND: AtomicUsize = AtomicUsize::new(0);
 static STATUS_HWND: AtomicUsize = AtomicUsize::new(0);
 static SESSION_PID: AtomicU32 = AtomicU32::new(0);
@@ -442,19 +441,15 @@ fn send_cmd(cmd: &str) -> Result<String, String> {
 // GUI
 // ---------------------------------------------------------------------------
 
-/// Queue one log line for the UI thread. Safe to call from any thread: it
-/// updates a bounded queue and posts a wake-up message instead of sending a
-/// synchronous message to a window owned by another thread.
+/// Queue one log line for the UI thread. Background threads never touch
+/// window handles: the UI timer drains the bounded queue in batches, so a
+/// failed wake-up cannot strand lines and a destroyed window cannot receive
+/// updates through a stale handle.
 fn append_ui(text: &str) {
-    let hwnd = MAIN_HWND.load(Ordering::SeqCst);
-    if hwnd == 0 {
-        return;
-    }
     PENDING_LOGS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(text);
-    unsafe { PostMessageW(hwnd as *mut c_void, WM_APP_LOG, 0, 0) };
 }
 
 /// Append raw text to the edit control. Runs on the UI thread only.
@@ -473,14 +468,10 @@ fn append_edit_raw(text: &str) {
 
 /// Drain queued log lines into the edit control on the UI thread.
 fn drain_pending_logs() {
-    let mut batch = String::new();
-    {
+    let batch = {
         let mut q = PENDING_LOGS.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(line) = q.pop() {
-            batch.push_str(&line);
-            batch.push_str("\r\n");
-        }
-    }
+        q.take_batch()
+    };
     if !batch.is_empty() {
         append_edit_raw(&batch);
     }
@@ -747,6 +738,10 @@ unsafe extern "system" fn wndproc(
                 103 => run_win_async(),
                 104 => run_async("info", || send_cmd("info")),
                 105 => {
+                    PENDING_LOGS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                     let hwnd = EDIT_HWND.load(Ordering::SeqCst) as *mut c_void;
                     if !hwnd.is_null() {
                         SendMessageW(hwnd, WM_SETTEXT, 0, wide("").as_ptr() as isize);
@@ -767,6 +762,7 @@ unsafe extern "system" fn wndproc(
             match wparam {
                 1 => refresh_status(),
                 2 => animate(hwnd),
+                TIMER_LOG_DRAIN => drain_pending_logs(),
                 _ => {}
             }
             0
@@ -781,17 +777,14 @@ unsafe extern "system" fn wndproc(
         }
         WM_APP_CLOSE => {
             unsafe { KillTimer(hwnd, 1) };
+            unsafe { KillTimer(hwnd, TIMER_LOG_DRAIN) };
             unsafe { DestroyWindow(hwnd) };
-            0
-        }
-        WM_APP_LOG => {
-            drain_pending_logs();
             0
         }
         WM_DESTROY => {
             // Workers may still finish after the window is gone; drop the
-            // handles so late log lines never reach a stale HWND.
-            MAIN_HWND.store(0, Ordering::SeqCst);
+            // handle so late drains never reach a stale HWND and bound any
+            // lines queued during shutdown.
             EDIT_HWND.store(0, Ordering::SeqCst);
             PENDING_LOGS
                 .lock()
@@ -834,7 +827,6 @@ fn gui() {
             hinst,
             std::ptr::null_mut(),
         );
-        MAIN_HWND.store(hwnd as usize, Ordering::SeqCst);
 
         let btn = |text: &str, x: i32, y: i32, id: usize| -> *mut c_void {
             CreateWindowExW(
@@ -918,6 +910,7 @@ fn gui() {
         setup_sprite();
         SetTimer(hwnd, 1, 1000, std::ptr::null_mut());
         SetTimer(hwnd, 2, 15, std::ptr::null_mut());
+        SetTimer(hwnd, TIMER_LOG_DRAIN, 50, std::ptr::null_mut());
         probe_existing();
         refresh_status();
         append_ui("PUKEY GODDESS SHOT TRICK trainer");

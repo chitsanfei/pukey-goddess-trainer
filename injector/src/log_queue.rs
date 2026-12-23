@@ -33,6 +33,17 @@ impl LogQueue {
         self.lines.pop_front()
     }
 
+    /// Remove every pending line and format them for the edit control,
+    /// appending CRLF to each line. Empty when nothing is queued.
+    pub fn take_batch(&mut self) -> String {
+        let mut batch = String::new();
+        while let Some(line) = self.lines.pop_front() {
+            batch.push_str(&line);
+            batch.push_str("\r\n");
+        }
+        batch
+    }
+
     pub fn clear(&mut self) {
         self.lines.clear();
     }
@@ -88,5 +99,41 @@ mod tests {
         q.clear();
         assert!(q.is_empty());
         assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn take_batch_formats_pending_lines_once() {
+        let mut q = LogQueue::new();
+        q.push("first");
+        q.push(String::from("second"));
+        assert_eq!(q.take_batch(), "first\r\nsecond\r\n");
+        assert!(q.is_empty());
+        // The next timer tick sees nothing left to append.
+        assert_eq!(q.take_batch(), "");
+    }
+
+    #[test]
+    fn cleared_pending_lines_do_not_reappear_on_next_drain() {
+        let mut q = LogQueue::new();
+        q.push("stale one");
+        q.push("stale two");
+        q.clear();
+        assert_eq!(q.take_batch(), "");
+        // New lines queued after Clear still show up normally.
+        q.push("fresh");
+        assert_eq!(q.take_batch(), "fresh\r\n");
+    }
+
+    #[test]
+    fn overflowing_queue_drains_only_newest_bounded_lines() {
+        let mut q = LogQueue::new();
+        for i in 0..MAX_PENDING_LOG_LINES + 2 {
+            q.push(format!("line {i}"));
+        }
+        let batch = q.take_batch();
+        assert!(batch.starts_with("line 2\r\n"));
+        assert!(batch.ends_with(&format!("line {}\r\n", MAX_PENDING_LOG_LINES + 1)));
+        assert_eq!(batch.lines().count(), MAX_PENDING_LOG_LINES);
+        assert_eq!(q.take_batch(), "");
     }
 }
