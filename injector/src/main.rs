@@ -1,9 +1,11 @@
 //! Trainer entry point: CLI `inject`/`eject` commands and the Win32 GUI.
 // Win32 FFI names keep SDK casing; some CLI helpers exist only for diagnostics.
 #![allow(non_snake_case, dead_code)]
+mod log_queue;
 mod sprite;
 mod win;
 
+use log_queue::LogQueue;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -13,13 +15,16 @@ use win::*;
 const TARGET_EXE: &str = "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe";
 const STEAM_URL: &str = "steam://rungameid/4150720";
 const WM_APP_CLOSE: u32 = 0x8001;
+const WM_APP_LOG: u32 = 0x8002;
 
+static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 static EDIT_HWND: AtomicUsize = AtomicUsize::new(0);
 static STATUS_HWND: AtomicUsize = AtomicUsize::new(0);
 static SESSION_PID: AtomicU32 = AtomicU32::new(0);
 static INJECTED: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicBool = AtomicBool::new(false);
 static LAST_WRITE: Mutex<String> = Mutex::new(String::new());
+static PENDING_LOGS: Mutex<LogQueue> = Mutex::new(LogQueue::new());
 static SPRITE_MEMDC: AtomicUsize = AtomicUsize::new(0);
 static SPRITE_BITS: AtomicUsize = AtomicUsize::new(0);
 static SPRITE_BMP: AtomicUsize = AtomicUsize::new(0);
@@ -437,17 +442,47 @@ fn send_cmd(cmd: &str) -> Result<String, String> {
 // GUI
 // ---------------------------------------------------------------------------
 
+/// Queue one log line for the UI thread. Safe to call from any thread: it
+/// updates a bounded queue and posts a wake-up message instead of sending a
+/// synchronous message to a window owned by another thread.
 fn append_ui(text: &str) {
+    let hwnd = MAIN_HWND.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    PENDING_LOGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(text);
+    unsafe { PostMessageW(hwnd as *mut c_void, WM_APP_LOG, 0, 0) };
+}
+
+/// Append raw text to the edit control. Runs on the UI thread only.
+fn append_edit_raw(text: &str) {
     let hwnd = EDIT_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
         return;
     }
-    let line = format!("{}\r\n", text);
-    let w = wide(&line);
+    let w = wide(text);
     unsafe {
         let h = hwnd as *mut c_void;
         SendMessageW(h, EM_SETSEL, usize::MAX, -1);
         SendMessageW(h, EM_REPLACESEL, 0, w.as_ptr() as isize);
+    }
+}
+
+/// Drain queued log lines into the edit control on the UI thread.
+fn drain_pending_logs() {
+    let mut batch = String::new();
+    {
+        let mut q = PENDING_LOGS.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(line) = q.pop() {
+            batch.push_str(&line);
+            batch.push_str("\r\n");
+        }
+    }
+    if !batch.is_empty() {
+        append_edit_raw(&batch);
     }
 }
 
@@ -749,7 +784,19 @@ unsafe extern "system" fn wndproc(
             unsafe { DestroyWindow(hwnd) };
             0
         }
+        WM_APP_LOG => {
+            drain_pending_logs();
+            0
+        }
         WM_DESTROY => {
+            // Workers may still finish after the window is gone; drop the
+            // handles so late log lines never reach a stale HWND.
+            MAIN_HWND.store(0, Ordering::SeqCst);
+            EDIT_HWND.store(0, Ordering::SeqCst);
+            PENDING_LOGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             PostQuitMessage(0);
             0
         }
@@ -787,6 +834,7 @@ fn gui() {
             hinst,
             std::ptr::null_mut(),
         );
+        MAIN_HWND.store(hwnd as usize, Ordering::SeqCst);
 
         let btn = |text: &str, x: i32, y: i32, id: usize| -> *mut c_void {
             CreateWindowExW(

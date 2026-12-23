@@ -1,0 +1,92 @@
+//! Bounded FIFO queue that carries log lines from worker threads to the UI
+//! thread. Kept free of Win32 imports so it can be unit-tested in isolation.
+
+use std::collections::VecDeque;
+
+/// Maximum number of queued log lines kept while the UI thread is busy.
+pub const MAX_PENDING_LOG_LINES: usize = 512;
+
+#[derive(Debug, Default)]
+pub struct LogQueue {
+    lines: VecDeque<String>,
+    dropped: usize,
+}
+
+impl LogQueue {
+    pub const fn new() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    /// Append one log line, discarding the oldest queued line when full.
+    pub fn push(&mut self, line: impl Into<String>) {
+        if self.lines.len() >= MAX_PENDING_LOG_LINES {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        self.lines.push_back(line.into());
+    }
+
+    pub fn pop(&mut self) -> Option<String> {
+        self.lines.pop_front()
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Number of oldest lines discarded because the queue was full.
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_and_pop_keep_fifo_order() {
+        let mut q = LogQueue::new();
+        assert!(q.is_empty());
+        q.push("first");
+        q.push(String::from("second"));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop().as_deref(), Some("first"));
+        assert_eq!(q.pop().as_deref(), Some("second"));
+        assert_eq!(q.pop(), None);
+        assert!(q.is_empty());
+        assert_eq!(q.dropped(), 0);
+    }
+
+    #[test]
+    fn queue_is_bounded_and_drops_oldest_lines() {
+        let mut q = LogQueue::new();
+        for i in 0..MAX_PENDING_LOG_LINES + 3 {
+            q.push(format!("line {i}"));
+        }
+        assert_eq!(q.len(), MAX_PENDING_LOG_LINES);
+        assert_eq!(q.dropped(), 3);
+        assert_eq!(q.pop().as_deref(), Some("line 3"));
+        assert_eq!(q.pop().as_deref(), Some("line 4"));
+    }
+
+    #[test]
+    fn clear_drops_pending_lines_without_touching_counter() {
+        let mut q = LogQueue::new();
+        q.push("pending");
+        q.clear();
+        assert!(q.is_empty());
+        assert_eq!(q.pop(), None);
+    }
+}
