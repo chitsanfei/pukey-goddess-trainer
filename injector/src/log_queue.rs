@@ -39,6 +39,9 @@ pub struct LogQueue {
     /// Counter values already reported by a drain notice.
     reported_dropped: usize,
     reported_truncated: usize,
+    /// Once closed, late pushes are ignored. Already enqueued lines stay
+    /// drainable so the UI thread can flush them before destroying its window.
+    closed: bool,
 }
 
 impl LogQueue {
@@ -50,7 +53,21 @@ impl LogQueue {
             truncated: 0,
             reported_dropped: 0,
             reported_truncated: 0,
+            closed: false,
         }
+    }
+
+    /// Stop accepting new lines. Lines already enqueued remain drainable by
+    /// [`Self::take_batch`] so the UI thread can flush them before closing its
+    /// window; pushes after this call are ignored without touching any window
+    /// handle or counter. Idempotent; [`Self::clear`] does not reopen the queue.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Whether [`Self::close`] has been called.
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// Append a log message. Multi-line messages are split into one queued
@@ -63,6 +80,9 @@ impl LogQueue {
     /// lines are evicted to respect the line and byte budgets; each eviction
     /// is counted in [`Self::dropped`].
     pub fn push(&mut self, line: impl AsRef<str>) {
+        if self.closed {
+            return;
+        }
         let src = line.as_ref();
         let mut rest = src;
         loop {
@@ -149,10 +169,14 @@ impl LogQueue {
         batch
     }
 
-    /// Drop every pending line. Unreported truncation/drop events from before
+    /// Drop every pending line. The boundary is "enqueued before this call":
+    /// lines whose `push` finished before `clear` acquired the queue are
+    /// removed, while a `push` that runs afterwards is accepted normally and
+    /// shown on the next drain. Unreported truncation/drop events from before
     /// the clear are marked reported too, so a stale notice cannot reappear
     /// after the user cleared the log; the cumulative counters stay readable
     /// and events after the clear are reported normally on the next drain.
+    /// Clearing a closed queue empties it and leaves it closed.
     pub fn clear(&mut self) {
         self.lines.clear();
         self.bytes = 0;
@@ -659,6 +683,118 @@ mod tests {
         assert!(notice.contains("已截断 1 行"), "notice: {notice}");
         assert_eq!(q.truncated(), 2);
         assert_eq!(q.take_batch(), "");
+    }
+
+    #[test]
+    fn close_flushes_enqueued_lines_then_ignores_late_pushes() {
+        let mut q = LogQueue::new();
+        q.push("before close 1");
+        q.push("before close 2\nsecond line");
+        assert_eq!(q.len(), 3);
+        assert!(!q.is_closed());
+        q.close();
+        assert!(q.is_closed());
+        // Late worker logs after close are ignored; enqueued lines stay put.
+        q.push("late 1");
+        q.push("late\nmulti");
+        assert_eq!(q.len(), 3);
+
+        // UI thread drains everything that was enqueued before close.
+        let batch = q.take_batch();
+        assert_eq!(batch, "before close 1\r\nbefore close 2\r\nsecond line\r\n");
+        assert_eq!(q.take_batch(), "");
+        assert_eq!(q.pending_bytes(), 0);
+
+        // Closing again is idempotent and pushes remain ignored.
+        q.close();
+        q.push("still late");
+        assert_eq!(q.take_batch(), "");
+        assert_eq!(q.dropped(), 0);
+        assert_eq!(q.truncated(), 0);
+    }
+
+    #[test]
+    fn close_drain_still_emits_pending_truncation_and_drop_notice() {
+        let mut q = LogQueue::new();
+        q.push("o".repeat(MAX_LOG_LINE_BYTES + 1));
+        for i in 0..MAX_PENDING_LOG_LINES + 1 {
+            q.push(format!("n{i}"));
+        }
+        let dropped_before = q.dropped();
+        assert_eq!(q.truncated(), 1);
+        assert!(dropped_before >= 1);
+
+        let expected_lines = q.len();
+        q.close();
+        q.push("late".repeat(MAX_LOG_LINE_BYTES)); // ignored: must not add counters
+        assert_eq!(q.dropped(), dropped_before);
+        assert_eq!(q.truncated(), 1);
+        assert_eq!(q.len(), expected_lines);
+
+        let batch = q.take_batch();
+        let (payload, notice) = split_notice(&batch);
+        assert!(batch.len() <= MAX_PENDING_LOG_BYTES);
+        assert_eq!(payload.lines().count(), expected_lines);
+        let notice = notice.expect("pre-close notice expected");
+        assert!(notice.contains("已截断 1 行"), "notice: {notice}");
+        assert!(
+            notice.contains(&format!("已丢弃 {dropped_before} 行")),
+            "notice: {notice}"
+        );
+        assert_eq!(q.take_batch(), "");
+    }
+
+    #[test]
+    fn clear_boundary_drops_enqueued_lines_and_keeps_later_messages() {
+        let mut q = LogQueue::new();
+        q.push("old one");
+        q.push("old two\nold three");
+        q.clear();
+        // Messages arriving after clear are accepted and shown normally.
+        q.push("new after clear");
+        let batch = q.take_batch();
+        assert_eq!(batch, "new after clear\r\n");
+        assert_eq!(q.take_batch(), "");
+        assert_eq!(q.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn clear_does_not_reopen_a_closed_queue() {
+        let mut q = LogQueue::new();
+        q.push("enqueued");
+        q.close();
+        q.clear();
+        assert!(q.is_closed());
+        assert!(q.is_empty());
+        q.push("late after clear");
+        assert!(q.is_empty());
+        assert_eq!(q.take_batch(), "");
+        assert_eq!(q.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn close_keeps_budget_and_counter_state_unchanged_for_ignored_pushes() {
+        let tail = "z".repeat(1024 - 5);
+        let mut q = LogQueue::new();
+        for i in 0..100 {
+            q.push(format!("{i:05}{tail}"));
+        }
+        let (len, bytes, dropped, truncated) =
+            (q.len(), q.pending_bytes(), q.dropped(), q.truncated());
+        q.close();
+        for _ in 0..1000 {
+            q.push("x".repeat(256 * 1024));
+            q.push("multi\nline\nlate");
+        }
+        assert_eq!(q.len(), len);
+        assert_eq!(q.pending_bytes(), bytes);
+        assert_eq!(q.dropped(), dropped);
+        assert_eq!(q.truncated(), truncated);
+        assert!(q.pending_bytes() <= MAX_PENDING_LOG_BYTES - NOTICE_RESERVE_BYTES);
+
+        let batch = q.take_batch();
+        assert!(batch.len() <= MAX_PENDING_LOG_BYTES);
+        assert_eq!(q.pending_bytes(), 0);
     }
 
     #[test]

@@ -739,6 +739,10 @@ unsafe extern "system" fn wndproc(
                 103 => run_win_async(),
                 104 => run_async("info", || send_cmd("info")),
                 105 => {
+                    // Clear removes lines whose push completed before this
+                    // lock; worker lines arriving afterwards are queued
+                    // normally and shown on the next drain. Pre-clear
+                    // truncation/drop notices are suppressed too.
                     PENDING_LOGS
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -779,18 +783,27 @@ unsafe extern "system" fn wndproc(
         WM_APP_CLOSE => {
             unsafe { KillTimer(hwnd, 1) };
             unsafe { KillTimer(hwnd, TIMER_LOG_DRAIN) };
+            // Stop accepting late worker logs first, then flush everything
+            // already enqueued to the edit control while it is still alive.
+            // Runs on the UI thread before DestroyWindow: no stale HWND, no
+            // cross-thread wait, and the exit sequence is unchanged.
+            PENDING_LOGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .close();
+            drain_pending_logs();
             unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_DESTROY => {
-            // Workers may still finish after the window is gone; drop the
-            // handle so late drains never reach a stale HWND and bound any
-            // lines queued during shutdown.
+            // Any destroy path stops accepting logs; drop the handle so late
+            // drains never reach a stale HWND and clear any remaining lines
+            // (a normal close already drained them in WM_APP_CLOSE).
             EDIT_HWND.store(0, Ordering::SeqCst);
-            PENDING_LOGS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            let mut logs = PENDING_LOGS.lock().unwrap_or_else(|e| e.into_inner());
+            logs.close();
+            logs.clear();
+            drop(logs);
             PostQuitMessage(0);
             0
         }
